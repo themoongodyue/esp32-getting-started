@@ -1,0 +1,15 @@
+# PlatformIO & ESP-IDF generated files
+**/.pio/
+**/managed_components/
+**/sdkconfig.esp32dev
+**/sdkconfig.esp32dev.old
+
+# Local IDE & verification logs
+**/.vscode/
+.guide-verification/
+
+# Python & OS
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
