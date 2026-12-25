@@ -20,5 +20,7 @@ pio run -e esp32dev
 | `04_tasks_queue` | FreeRTOS 任务与队列 |
 | `05_wifi_http` | Wi-Fi、事件组和 HTTP GET |
 | `06_oled_dashboard` | OLED 综合仪表盘 |
+| `07_oled_dashboard_cpp` | OLED 综合仪表盘（C++ 面向对象参考版） |
+| `08_gpio_interrupt` | GPIO 外部中断（手写 ISR）与下半部消抖 |
 
 所有工程固定为 `platformio/espressif32@6.13.0`（ESP-IDF 5.5.3）和普通 ESP32。公共配置相同，工程之间独立。

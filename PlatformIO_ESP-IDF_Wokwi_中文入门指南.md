@@ -1,6 +1,6 @@
 # PlatformIO + ESP-IDF + Wokwi 中文入门指南
 
-从 VS Code 插件安装，到六个可复现的 ESP32 仿真实验。
+从 VS Code 插件安装，到七个可复现的 ESP32 仿真实验（含手写 GPIO 外部中断）。
 
 编写日期：2026-10-02。适用系统：Windows 10/11；其他系统可沿用代码与配置，终端和路径操作略有不同。
 
@@ -42,10 +42,11 @@
 - [10. 实验四：FreeRTOS 任务与队列](#tasks)
 - [11. 实验五：Wi-Fi 与 HTTP 请求](#network)
 - [12. 实验六：OLED 综合仪表盘](#oled)
-- [13. 日常开发、配置和组件管理](#workflow)
-- [14. 常见问题排查](#troubleshooting)
-- [15. 学习安排与下一步](#learning)
-- [16. 验证记录与官方资料](#references)
+- [13. 实验七：GPIO 外部中断（手写 ISR）](#interrupt)
+- [14. 日常开发、配置和组件管理](#workflow)
+- [15. 常见问题排查](#troubleshooting)
+- [16. 学习安排与下一步](#learning)
+- [17. 验证记录与官方资料](#references)
 
 <a id="toolchain"></a>
 
@@ -148,16 +149,18 @@ $pioExe = Join-Path $env:USERPROFILE '.platformio\penv\Scripts\platformio.exe'
 
 ### 3.2 使用本指南配套工程
 
-本指南同目录的 `examples` 中已经提供六个完整工程：
+本指南同目录的 `examples` 中提供了完整的配套工程（其中 `01`～`06` 和 `08` 为本文七个 C 语言实验，`07_oled_dashboard_cpp` 为实验六的 C++ 重构参考版）：
 
 | 路径 | 内容 |
 |---|---|
 | [examples/01_blink](examples/01_blink/) | LED 闪烁与日志 |
-| [examples/02_button](examples/02_button/) | 按钮消抖并切换 LED |
+| [examples/02_button](examples/02_button/) | 按钮消抖并切换 LED（轮询） |
 | [examples/03_adc_pwm](examples/03_adc_pwm/) | 电位器调光 |
 | [examples/04_tasks_queue](examples/04_tasks_queue/) | 两个任务通过队列通信 |
 | [examples/05_wifi_http](examples/05_wifi_http/) | Wi-Fi 联网和 HTTP 请求 |
 | [examples/06_oled_dashboard](examples/06_oled_dashboard/) | 按钮、LED、Wi-Fi、OLED 仪表盘 |
+| [examples/07_oled_dashboard_cpp](examples/07_oled_dashboard_cpp/) | OLED 综合仪表盘（C++ 面向对象参考版） |
+| [examples/08_gpio_interrupt](examples/08_gpio_interrupt/) | GPIO 外部中断（手写 ISR）与下半部消抖 |
 
 想理解工程，按顺序阅读和手动输入代码。想先看结果，本机已经准备好一份与上述源码一致的纯英文路径副本：
 
@@ -237,7 +240,7 @@ PlatformIO 默认把源文件放在 `src`；原生 ESP-IDF 常用 `main` 目录�
 
 ## 5. 写好公共配置和电路
 
-以下文件是六个实验共用的配置。把代码块放进相应文件，文件名和目录层级必须一致。
+以下文件是各实验共用的配置。把代码块放进相应文件，文件名和目录层级必须一致。
 
 ### 5.1 `platformio.ini`
 
@@ -1076,7 +1079,7 @@ LED 的状态和计数只由 `led_task` 修改。这能避免多个任务同时�
 - [ ] 每次点击计数一次，长按不反复计数。
 - [ ] 能说明队列元素大小和容量各是什么意思。
 
-进阶练习：增加 `BUTTON_RELEASED`，或让长按事件切换到自动闪烁模式。
+进阶练习：增加 `BUTTON_RELEASED`，或让长按事件切换到自动闪烁模式。如果不想让任务每 10 ms 定时轮询按键引脚，而是希望由硬件电平跳变直接触发中断，可继续阅读 [实验七：GPIO 外部中断（手写 ISR）](#interrupt)。
 
 <a id="network"></a>
 
@@ -1898,11 +1901,335 @@ LED ON
 - [ ] 能指出 Wi-Fi 模块、显示模块和业务模块分别在哪里。
 - [ ] 能解释队列解决的通信问题、临界区保护的数据以及屏幕刷新过程。
 
+<a id="interrupt"></a>
+
+## 13. 实验七：GPIO 外部中断（手写 ISR）
+
+目标：不再使用每 10 ms 定时轮询读取按钮，而是启用 GPIO19 的硬件下降沿中断，手写中断服务程序（ISR）把中断事件投递到队列，由下半部任务完成消抖、LED 切换与日志输出。
+
+配套工程为 [examples/08_gpio_interrupt](examples/08_gpio_interrupt/)（注：`examples/07_oled_dashboard_cpp` 为实验六的 C++ 重构参考工程）。公共配置和 `src/CMakeLists.txt` 与实验一相同，电路接线与实验二、实验四完全一致（LED 接 GPIO18，按钮接 GPIO19 和 GND），便于直接对比**轮询**与**硬件中断**两种驱动方式的差异。
+
+### 13.1 轮询 vs 中断：上下半部架构
+
+在实验二和实验四中，按钮检测代码每 10 ms 醒来一次调用 `gpio_get_level()`，即使没人按键也会持续唤醒 CPU。改用硬件外部中断后，平时处理任务完全阻塞休眠；只有按键真正产生电平下降沿时，硬件才打断当前执行流进入我们手写的 ISR。
+
+为了保证中断响应迅速且不触发系统崩溃，嵌入式系统普遍把中断拆成**上半部（ISR）**和**下半部（任务）**：
+
+```text
+按下按钮（GPIO19 下降沿：1 → 0）
+        │ 硬件立即触发中断
+        ▼
+button_isr_handler（上半部 ISR，位于 IRAM）
+  • 递增原始中断序号、记录当前 tick
+  • xQueueSendFromISR() 投递事件到队列
+  • 若唤醒更高优先级任务，调用 portYIELD_FROM_ISR()
+        │
+        ▼
+irq_queue（容量 16，解耦中断上下文与任务上下文）
+        │ xQueueReceive(..., portMAX_DELAY)
+        ▼
+button_irq_task（下半部普通 FreeRTOS 任务）
+  • 延时 30 ms 等待机械抖动结束
+  • 排空抖动期间进入队列的多余边沿事件
+  • 再读 gpio_get_level() 核对引脚是否仍为低电平 0
+  • 确认有效按下 → 切换 LED、计数、输出日志
+```
+
+### 13.2 完整 `diagram.json`
+
+电路与实验二相同，仅将按钮文字标为 `IRQ`，依然支持鼠标点击或按键盘 `Q` 键触发：
+
+<!-- CODE: examples/08_gpio_interrupt/diagram.json -->
+
+```json
+{
+  "version": 1,
+  "author": "ESP32 learning guide",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led",
+      "top": -30,
+      "left": 230,
+      "attrs": {
+        "color": "red"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r1",
+      "top": 70,
+      "left": 220,
+      "attrs": {
+        "value": "220"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn",
+      "top": 170,
+      "left": 230,
+      "attrs": {
+        "color": "blue",
+        "label": "IRQ",
+        "key": "q"
+      }
+    }
+  ],
+  "connections": [
+    [
+      "esp:18",
+      "r1:1",
+      "green",
+      []
+    ],
+    [
+      "r1:2",
+      "led:A",
+      "green",
+      []
+    ],
+    [
+      "led:C",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "esp:TX",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX",
+      "$serialMonitor:TX",
+      "",
+      []
+    ],
+    [
+      "esp:19",
+      "btn:1.l",
+      "blue",
+      []
+    ],
+    [
+      "btn:2.l",
+      "esp:GND.1",
+      "black",
+      []
+    ]
+  ]
+}
+```
+
+### 13.3 完整 `src/main.c`
+
+<!-- CODE: examples/08_gpio_interrupt/src/main.c -->
+
+```c
+#include <stdbool.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_err.h"
+#include "esp_log.h"
+
+#define LED_GPIO GPIO_NUM_18
+#define BUTTON_GPIO GPIO_NUM_19
+#define DEBOUNCE_MS 30
+#define ESP_INTR_FLAG_DEFAULT 0
+
+static const char *TAG = "gpio_irq";
+static QueueHandle_t irq_queue;
+
+typedef struct {
+    gpio_num_t gpio_num;
+    uint32_t raw_irq_seq;
+    TickType_t irq_tick;
+} button_irq_event_t;
+
+/*
+ * GPIO 下降沿中断服务程序（ISR，中断上半部）
+ * 注意：ISR 必须尽量短小，绝不能调用 ESP_LOGI、vTaskDelay 或普通 xQueueSend。
+ */
+static void IRAM_ATTR button_isr_handler(void *arg)
+{
+    static uint32_t raw_irq_seq = 0;
+    raw_irq_seq++;
+
+    button_irq_event_t event = {
+        .gpio_num = (gpio_num_t)(uintptr_t)arg,
+        .raw_irq_seq = raw_irq_seq,
+        .irq_tick = xTaskGetTickCountFromISR(),
+    };
+
+    BaseType_t high_task_wakeup = pdFALSE;
+    (void)xQueueSendFromISR(irq_queue, &event, &high_task_wakeup);
+    if (high_task_wakeup == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+/*
+ * 中断下半部处理任务：平时阻塞等待队列，不占用 CPU 轮询。
+ * 收到边沿中断后等待抖动结束、排空抖动期间的额外边沿，再核对引脚电平。
+ */
+static void button_irq_task(void *arg)
+{
+    (void)arg;
+    bool led_on = false;
+    uint32_t press_count = 0;
+    button_irq_event_t event;
+
+    while (true) {
+        if (xQueueReceive(irq_queue, &event, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
+
+        uint32_t latest_seq = event.raw_irq_seq;
+        uint32_t extra_edges = 0;
+        button_irq_event_t dropped;
+        while (xQueueReceive(irq_queue, &dropped, 0) == pdTRUE) {
+            latest_seq = dropped.raw_irq_seq;
+            extra_edges++;
+        }
+
+        if (gpio_get_level(event.gpio_num) == 0) {
+            led_on = !led_on;
+            press_count++;
+            ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, led_on));
+            ESP_LOGI(TAG,
+                     "press=%" PRIu32 ", LED=%s (gpio=%d, tick=%" PRIu32
+                     ", raw_irq=%" PRIu32 ", bounce_filtered=%" PRIu32 ")",
+                     press_count, led_on ? "ON" : "OFF",
+                     (int)event.gpio_num, (uint32_t)event.irq_tick,
+                     latest_seq, extra_edges);
+        } else {
+            ESP_LOGI(TAG,
+                     "Ignored glitch/release bounce (gpio=%d, raw_irq=%" PRIu32
+                     ", extra_edges=%" PRIu32 ")",
+                     (int)event.gpio_num, latest_seq, extra_edges);
+        }
+    }
+}
+
+void app_main(void)
+{
+    gpio_config_t led_config = {
+        .pin_bit_mask = 1ULL << LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config_t button_config = {
+        .pin_bit_mask = 1ULL << BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .intr_type = GPIO_INTR_NEGEDGE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&led_config));
+    ESP_ERROR_CHECK(gpio_config(&button_config));
+    ESP_ERROR_CHECK(gpio_set_level(LED_GPIO, 0));
+
+    /* 先创建队列与处理任务，再安装中断服务，防止首个中断到达时队列尚未就绪 */
+    irq_queue = xQueueCreate(16, sizeof(button_irq_event_t));
+    ESP_ERROR_CHECK(irq_queue != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+
+    BaseType_t ret = xTaskCreate(button_irq_task, "button_irq", 3072, NULL, 5, NULL);
+    ESP_ERROR_CHECK(ret == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
+    ESP_ERROR_CHECK(gpio_install_isr_service(ESP_INTR_FLAG_DEFAULT));
+    ESP_ERROR_CHECK(gpio_isr_handler_add(
+        BUTTON_GPIO, button_isr_handler, (void *)(uintptr_t)BUTTON_GPIO));
+
+    ESP_LOGI(TAG, "GPIO interrupt ready on GPIO %d (falling edge)", BUTTON_GPIO);
+}
+```
+
+### 13.4 理解手写中断的四个核心要点
+
+**1. 配置边沿触发并绑定 ISR**
+
+此前实验的按钮配置都是 `.intr_type = GPIO_INTR_DISABLE`。这里改成 `GPIO_INTR_NEGEDGE`（下降沿触发），因为按钮启用内部上拉、按下接 GND，按下瞬间正好产生高电平到低电平的跳变。常见触发类型如下：
+
+| 触发枚举 | 含义 | 常见用途 |
+|---|---|---|
+| `GPIO_INTR_NEGEDGE` | 下降沿（1 → 0） | 低电平有效按键按下 |
+| `GPIO_INTR_POSEDGE` | 上升沿（0 → 1） | 高电平有效信号、按键松开 |
+| `GPIO_INTR_ANYEDGE` | 双边沿（任意跳变） | 同时捕获按下和释放、编码器脉冲 |
+| `GPIO_INTR_LOW_LEVEL` / `HIGH_LEVEL` | 电平触发 | 持续低/高电平期间反复触发（需及时屏蔽或清除外部信号源） |
+
+`gpio_install_isr_service(ESP_INTR_FLAG_DEFAULT)` 安装 ESP-IDF 的按引脚分发服务（整个程序只需安装一次）；随后 `gpio_isr_handler_add()` 把我们手写的 `button_isr_handler` 绑定到 `GPIO_NUM_19`，并通过 `(void *)(uintptr_t)BUTTON_GPIO` 把引脚号作为回调参数传入，以后新增第二个按键时可以复用同一个 ISR 函数。[ESP-IDF 5.5 GPIO 中断说明](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/peripherals/gpio.html)
+
+**2. 初始化顺序不能颠倒**
+
+`app_main()` 中必须**先创建 `irq_queue` 和 `button_irq_task`，再安装中断服务并注册回调**。如果先开中断再建队列，只要在建队列前引脚上出现抖动或噪声，ISR 里调用 `xQueueSendFromISR(irq_queue, ...)` 就会访问空句柄，直接触发 `Guru Meditation Error` 崩溃。
+
+**3. `IRAM_ATTR` 与 ISR 禁区**
+
+中断上下文不是普通任务，编写手写 ISR 必须遵守严格限制：
+
+- **`IRAM_ATTR`**：来自 `esp_attr.h`，告诉链接器把函数放进内部 RAM（IRAM），而不是外部 Flash。写 NVS/Flash 时 Flash Cache 会短暂关闭，位于 IRAM 的中断函数可避免取指崩溃；即使这里使用默认中断标志 `0`，为 ISR 标注 `IRAM_ATTR` 也是 ESP-IDF 官方示例的通用规范。
+- **绝不能阻塞或打印日志**：不要在 ISR 中调用 `ESP_LOGI()`、`printf()`、`vTaskDelay()`、`malloc()` 或普通 `xQueueSend()`。串口输出耗时且内部加锁，极易触发中断看门狗（Interrupt WDT）或断言崩溃。
+- **只能调用 `FromISR` 族 API**：本例使用 `xTaskGetTickCountFromISR()` 和 `xQueueSendFromISR()`。当 `xQueueSendFromISR()` 把 `high_task_wakeup` 设为 `pdTRUE` 时，说明刚唤醒的 `button_irq_task` 优先级高于被打断的代码，此时调用 `portYIELD_FROM_ISR()` 即可在退出中断瞬间立刻切换任务，获得最低延迟。[ESP-IDF FreeRTOS 中断安全 API](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32/api-reference/system/freertos_idf.html)
+
+**4. 下半部消抖为何既能防按下抖动，又能防释放抖动**
+
+机械按键不仅在**按下**时会抖动，在**长按后松开**的瞬间也会弹跳出 `1 → 0` 的虚假下降沿。如果只靠“判断两次中断时间差是否超过 30 ms”来消抖，长按 1 秒后松手就会误触发第二次计数。
+
+本实验的下半部做法可以同时避免这两类误触发：
+
+1. 收到首个下降沿事件后，任务延时 `30 ms` 等待触点稳定；
+2. 用非阻塞 `xQueueReceive(..., 0)` 排空这 30 ms 内积压的额外抖动边沿，并统计 `bounce_filtered`；
+3. 最后调用 `gpio_get_level()` 复核引脚当前电平：若仍为 `0`，说明确实处于按下状态，切换 LED 并计数；若已回到 `1`，则说明刚才只是短毛刺或松手时的释放弹跳，直接忽略并打印提示。
+
+因此日志里的 `raw_irq`（累计硬件触发次数）通常会大于 `press`（有效按下次数），能直观看到机械抖动确实触发了多次硬件中断。
+
+### 13.5 构建、仿真与验收
+
+1. 用 VS Code 打开 `examples/08_gpio_interrupt`（或纯英文路径副本）。
+2. 在 PlatformIO 终端运行 `pio run -e esp32dev`，确认出现 `SUCCESS`。
+3. 按 `F1` 运行 `Wokwi: Start Simulator`，查看串口终端启动日志：
+
+```text
+I (...) gpio_irq: GPIO interrupt ready on GPIO 19 (falling edge)
+I (...) gpio_irq: press=1, LED=ON (gpio=19, tick=..., raw_irq=..., bounce_filtered=...)
+I (...) gpio_irq: Ignored glitch/release bounce (gpio=19, raw_irq=..., extra_edges=...)
+```
+
+4. 多次短按（按住至少 50 ms 后松开）与长按（按住 1 秒以上再松开），对照 LED 状态与日志中的 `press`、`raw_irq`、`bounce_filtered`。
+
+验收清单：
+
+- [ ] 不按按钮时无持续轮询代码，任务阻塞等待队列事件。
+- [ ] 每次正常点击只增加一次 `press`，LED 同步翻转。
+- [ ] 长按 1 秒后松开，不会在松手瞬间多算一次按下。
+- [ ] 日志中能观察到 `raw_irq` 与 `press` 的差异，理解硬件抖动与下半部消抖的作用。
+- [ ] 能说出至少三条 ISR 中不能调用的 API，以及为什么必须先建队列再注册中断。
+
+进阶练习：
+1. 在 `diagram.json` 中再接一个按钮到其他空闲 GPIO，复用同一个 `button_isr_handler`（靠 `arg` 区分是哪个引脚触发）。
+2. 如果只需要“唤醒任务”而不传递结构体数据，尝试把队列替换为更轻量的 `vTaskNotifyGiveFromISR()` / `ulTaskNotifyTake()`。
+
 <a id="workflow"></a>
 
-## 13. 日常开发、配置和组件管理
+## 14. 日常开发、配置和组件管理
 
-### 13.1 固定的一轮开发
+### 14.1 固定的一轮开发
 
 ```text
 修改 C 源码或配置 → 保存 → PlatformIO Build → 查看 SUCCESS
@@ -1911,7 +2238,7 @@ LED ON
 
 修改电路后也应重启一次仿真，确认代码中的引脚和电路匹配。改引脚只改 JSON 或只改 C 代码都不够。
 
-### 13.2 常用命令
+### 14.2 常用命令
 
 以下命令在具体实验根目录中执行：
 
@@ -1933,15 +2260,15 @@ pio run -d C:/Users/yueca/esp32-learning-guide/01_blink -e esp32dev
 
 其他电脑将路径替换为自己的目录。这适用于命令行构建；Wokwi 的 UI 仿真仍建议单独打开具体项目。
 
-### 13.3 `menuconfig`、defaults 与实际配置
+### 14.3 `menuconfig`、defaults 与实际配置
 
 `platformio.ini` 管构建工具和平台选择；`sdkconfig` 管 ESP-IDF 内部功能。它们职责不同。例如换目标板看前者，改 FreeRTOS tick 或日志级别看后者。
 
 运行 menuconfig 后，可以检查 `Component config` 下的相关项目。保存退出后重新构建，设置才会进入新固件。改 defaults 时还要考虑已有环境配置的优先级，不能只看 defaults 文件就断言当前值已生效。
 
-### 13.4 新增自己的组件
+### 14.4 新增自己的组件
 
-六个实验中把模块放在 `src`，适合小工程。规模变大后，可以建立：
+前面实验中把模块放在 `src`，适合小工程。规模变大后，可以建立：
 
 ```text
 components/
@@ -1966,7 +2293,7 @@ idf_component_register(
 
 Arduino Library Manager 里的库与 ESP-IDF 组件不能默认互换。看见教程使用 `Adafruit_...` 或 `Arduino.h` 时，先确认它的框架；不要把依赖名称直接塞进纯 ESP-IDF 工程并期望自动兼容。
 
-### 13.5 从仿真迁移到实物
+### 14.5 从仿真迁移到实物
 
 基本流程是在核对真实板型、供电、外设引脚与配置后，连接 USB，再使用 PlatformIO Upload 和 Monitor。代码中的 `Wokwi-GUEST` 需要换成实际 Wi-Fi 信息；不要把个人密码提交到公开仓库。
 
@@ -1974,7 +2301,7 @@ Arduino Library Manager 里的库与 ESP-IDF 组件不能默认互换。看见�
 
 <a id="troubleshooting"></a>
 
-## 14. 常见问题排查
+## 15. 常见问题排查
 
 先区分失败发生在哪一层：插件安装、依赖下载、编译、固件加载，还是程序运行。不同层的问题不能通过反复修改 C 代码解决。
 
@@ -1992,6 +2319,7 @@ Arduino Library Manager 里的库与 ESP-IDF 组件不能默认互换。看见�
 | JSON 解析失败 | 是否有尾随逗号、中文引号或注释；JSON 不允许这些写法 |
 | LED 不亮但日志切换 | GPIO18、LED A/C、电阻和 GND 是否匹配 |
 | 按钮一直触发或没有变化 | 是否接在接点 1 与 2；是否启用上拉；按下要持续超过消抖时间 |
+| 开启 GPIO 中断后按键直接崩溃或看门狗重启 | 检查 ISR 是否标注 `IRAM_ATTR`；禁止在 ISR 内调用 `ESP_LOGI`、`vTaskDelay` 或非 `FromISR` API；确认已先创建队列再注册中断 |
 | 按 Q 不工作 | 先让仿真电路获得焦点，或用鼠标测试 |
 | ADC 数值不变 | 是否操作了电位器；SIG 是否接 GPIO34；ADC1 通道是否为 6 |
 | PWM 数值变化但 LED 不变 | 是否调用 `ledc_update_duty()`，通道与 GPIO 是否对应 |
@@ -2015,7 +2343,7 @@ I (1234) button: press=1, LED=ON
 
 <a id="learning"></a>
 
-## 15. 学习安排与下一步
+## 16. 学习安排与下一步
 
 一个可参考的节奏：
 
@@ -2027,6 +2355,7 @@ I (1234) button: press=1, LED=ON
 | 第 4 次 | 实验四 | 可画出任务间的数据流 |
 | 第 5 次 | 实验五 | 可解释事件、IP、HTTP 状态 |
 | 第 6～7 次 | 实验六 | 可独立运行并修改综合仪表盘 |
+| 第 8 次 | 实验七 | 可解释轮询与中断的差异、ISR 限制及上下半部消抖 |
 
 每次在跑通原版后只改一个参数或一项行为，例如引脚、延时、队列事件或显示内容，预测现象再运行验证。把“能运行”逐步变成“能解释为什么运行”。
 
@@ -2038,15 +2367,15 @@ I (1234) button: press=1, LED=ON
 
 <a id="references"></a>
 
-## 16. 验证记录与官方资料
+## 17. 验证记录与官方资料
 
-### 16.1 本文验证范围
+### 17.1 本文验证范围
 
 <!-- VALIDATION -->
 
-- 验证日期：2026-10-02；系统为 Windows，PlatformIO Core 6.2.0，`espressif32 6.13.0`，ESP-IDF 5.5.3。
-- 已通过：六个工程的配置、源码引用、JSON 接线、文档代码块与手写源码一致性检查。
-- 已通过：纯英文工程副本中的六个工程全部实际编译、链接和生成固件；54 个手写文件与本指南配套源码相同。
+- 验证日期：2026-10-02（实验一～六）与 2026-12-25（新增实验七 `08_gpio_interrupt`）；系统为 Windows，PlatformIO Core 6.2.0，`espressif32 6.13.0`，ESP-IDF 5.5.3。
+- 已通过：七个 C 实验工程的配置、源码引用、JSON 接线、文档代码块与手写源码一致性检查。
+- 已通过：七个工程全部实际编译、链接和生成固件（零警告零错误）。
 - 已核对：生成配置中的 1000 Hz tick、4 MB Flash，以及启动器、分区表、应用加载偏移与手写 Wokwi 描述一致。
 
 | 工程 | 构建结果 | 应用镜像字节数 |
@@ -2057,6 +2386,7 @@ I (1234) button: press=1, LED=ON
 | `04_tasks_queue` | SUCCESS | 169504 |
 | `05_wifi_http` | SUCCESS | 873216 |
 | `06_oled_dashboard` | SUCCESS | 772448 |
+| `08_gpio_interrupt` | SUCCESS | 172064 |
 
 构建副本位于 `C:\Users\yueca\esp32-learning-guide`，详细结果保存在 [构建记录](.guide-verification/build-results.json)。本会话未操作 Wokwi 的可视化仿真；编译通过不等于完成运行验收。激活 Wokwi 后，按各章步骤启动并完成验收清单，以确认本机的 LED、按钮、网络和显示现象。
 
@@ -2064,7 +2394,7 @@ I (1234) button: press=1, LED=ON
 
 文中的日志和 OLED 画面是预期结果示意，时间、地址和外部 HTTP 响应不要求逐字符一致。完成各章的验收操作，才算在你本机完成运行验证。
 
-### 16.2 推荐查阅顺序
+### 17.2 推荐查阅顺序
 
 - [PlatformIO IDE for VS Code](https://docs.platformio.org/en/latest/integration/ide/vscode.html)：编辑器、安装和工具使用。
 - [PlatformIO ESP-IDF 框架](https://docs.platformio.org/en/latest/frameworks/espidf.html)：项目结构与配置。
